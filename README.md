@@ -84,7 +84,7 @@ MEOO_EXTRA_MODELS=my-model-a,my-model-b
 
 接口没给批次明细时退回一条聚合窗口（分母 = 剩余 + 已用 + 冻结），免得卡片上只剩余额没有条；手填项目服务 AK 的登录读不到积分账户，卡片会说明要用浏览器授权。
 
-另有一条只读的「每日登录」窗口：展示 Meoo 官方「每日首次登录赠送积分」的额度（当前 2,000 积分/日，见 [订阅套餐&积分说明](https://docs.meoo.com/pricing.md)）；权益接口如果一并回了今日是否已发，就补一句「今日已到账」。插件**不代签、不自动领取**——每日赠送仍由你在 meoo.com 正常登录时由服务端发放。
+另有一条「每日登录」窗口：展示 Meoo 官方「每日首次登录赠送积分」的额度（当前 2,000 积分/日，见 [订阅套餐&积分说明](https://docs.meoo.com/pricing.md)）。浏览器授权账号支持 **自动签到** 与 **立即签到**：插件先核对当天 `DAILY_LOGIN` 批次，未到账时按需续期 OAuth，并执行官方登录链同款的 `identity` 核验，再回读积分确认；只有当天批次真实出现才报告签到成功。手填项目服务 AK 没有网页会话，只支持查看积分，不支持主动签到。
 
 ## 思考强度
 
@@ -99,17 +99,19 @@ MEOO_EXTRA_MODELS=my-model-a,my-model-b
 opencode-meoo-auth
   ├─ OAuth(PKCE) 登录 meoo            → access/refresh token 存宿主账号记录
   ├─ /open/v1/cli-compat/...          → 身份、项目列表、项目服务 AK（自动开通云服务）
+  ├─ auth.checkin                     → 每日登录签到、立即签到与到账回读
   ├─ GET {gateway}/models             → 当前可用模型目录（10 分钟缓存）
   └─ loader                            → baseURL + apiKey(项目服务 AK) 交给宿主 SDK
                                           ↓
                         Magpie 的模型选择器 / OpenCode 的 provider 列表
 ```
 
-## 登录方式（三选一）
+## 登录方式（四选一）
 
 | 方式 | 适合谁 | 要人工做什么 |
 | --- | --- | --- |
 | **浏览器授权**（PKCE，本机 loopback 自动收回调） | 大多数人 | 浏览器里点一次「授权」；身份、项目、云服务 AK 之后全自动 |
+| **复制授权链接**（不自动打开默认浏览器） | 添加另一个账号、换浏览器或隐私窗口 | 复制链接到目标浏览器打开并完成授权；本机 loopback 仍自动收回调 |
 | **复用本机登录态** | 已在用 dsh-meoo-connect 或 meoo-proxy 的人 | 无——只读 `$DSH_HOME/meoo/state.json` 或 `~/.meoo-proxy/config.json`，不会写这两个文件 |
 | **手填项目服务 AK** | 不想走 OAuth / 账号下多项目想精确指定的人 | 在 meoo.com 打开项目 → 云服务，复制 `meoo_project_service_v1.` 开头的 AK 粘贴；保存前会用网关 `/models` 校验一次 |
 
@@ -184,14 +186,14 @@ opencode auth login   # 选 Meoo
 
 - 凭证（token、AK）只存在宿主的账号记录里：Magpie 的 `plugin-auth.json`、OpenCode 的 `auth.json`。本插件自己不落地任何文件。
 - 「复用本机登录态」是严格只读的，不会写 dsh-meoo-connect / meoo-proxy 的文件，也不消耗它们的 refresh token 之外的东西（续期结果只写回 Magpie 自己的记录）。
-- 不代签：插件只读积分与套餐权益（`/account/points`、`/account/entitlement`），不模拟登录、不调用任何领取接口。
+- 签到复用浏览器授权账号的 OAuth 登录态，按需续期并执行 `identity` 核验后回读积分；不读取浏览器 Cookie，不保存额外签到文件。
 - 调用消耗 Meoo 账号自身额度，插件不绕过任何计费；与 Meoo 官方无关联，是第三方集成。
 
 ## 开发
 
 ```bash
 node --check index.mjs && node --check opencode.mjs
-node --test test/offline.test.mjs   # 27 项：假 fetch + 假 client，含浏览器 PKCE loopback 全流程
+node --test test/offline.test.mjs   # 47 项：假 fetch + 假 client，含签到、复制链接与浏览器 PKCE loopback 全流程
 ```
 
 Windows 沙箱里跑测试要关掉测试隔离（沙箱禁命名管道，`spawn EPERM`）：

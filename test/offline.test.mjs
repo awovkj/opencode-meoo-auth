@@ -24,6 +24,8 @@ const {
   clientIdFor,
   isStale,
   dailyLoginOf,
+  shanghaiDate,
+  dailyGrantOf,
 } = _internal
 
 const GATEWAY = "https://gw.test/meoo/v1"
@@ -815,6 +817,96 @@ test("dailyLoginOf：按 typeCode/typeName 找权益；0 或缺失不算；-1 �
   assert.equal(dailyLoginOf(null), null)
 })
 
+// ---- 每日登录签到（checkin）---------------------------------------------------
+
+const dailyPoints = (day = shanghaiDate()) => ({
+  data: {
+    account: { availableBalance: 2000, totalConsumed: 0, frozenBalance: 0 },
+    activeGrants: [{
+      sourceType: "DAILY_LOGIN", sourceTypeName: "登录赠送积分",
+      totalInitialAmount: 2000, totalRemainingAmount: 2000,
+      grantDetails: [{ effectiveDate: `${day}T00:00:00`, remainingAmount: 2000, expiresDate: "2099-01-01T00:00:00" }],
+    }],
+  },
+})
+
+test("dailyGrantOf：按北京时间与 DAILY_LOGIN 批次识别今日签到", () => {
+  const day = shanghaiDate()
+  assert.equal(shanghaiDate(Date.UTC(2026, 10, 12, 1, 0, 0)), "2026-11-12")
+  assert.equal(shanghaiDate(Date.UTC(2026, 10, 11, 16, 0, 0)), "2026-11-12")
+  assert.ok(dailyGrantOf(dailyPoints(day).data, day))
+  assert.equal(dailyGrantOf(dailyPoints("2000-01-01").data, day), null)
+  assert.equal(dailyGrantOf({ activeGrants: [{ sourceType: "SUBSCRIPTION", effectiveDate: day }] }, day), null)
+})
+
+test("checkin：今日已有发放批次时直接 done，不重复执行 identity 核验", async () => {
+  const { hooks } = await plugin(fakeClient())
+  const auth = { type: "oauth", apiBase: "https://meoo.test", access: "acc-1", refresh: "", expires: Date.now() + 3600_000 }
+  await withFetch(async (mock) => {
+    const result = await hooks.auth.checkin(async () => auth)
+    assert.equal(result.outcome, "done")
+    assert.equal(mock.calls.length, 1)
+    assert.ok(mock.calls[0].url.includes("/account/points"))
+    assert.ok(!mock.calls.some((c) => c.url.includes("/api/mc/entitlement/init")))
+  }, [[/\/account\/points/, () => json(dailyPoints())]])
+})
+
+test("checkin：没有今日批次时执行 identity 核验并回读，返回 claimed 与实际积分", async () => {
+  const { hooks } = await plugin(fakeClient())
+  const auth = { type: "oauth", apiBase: "https://meoo.test", access: "acc-old", refresh: "ref-checkin", expires: Date.now() + 3600_000 }
+  let pointCalls = 0
+  await withFetch(async (mock) => {
+    const result = await hooks.auth.checkin(async () => auth)
+    assert.equal(result.outcome, "claimed")
+    assert.equal(result.credit, 2000)
+    assert.equal(pointCalls, 2)
+    const identity = mock.calls.find((c) => c.url.includes("/account/identity"))
+    assert.ok(identity)
+    assert.equal(identity.init.method, "GET")
+    assert.equal(identity.init.headers.authorization, "Bearer acc-1", "有 refresh 时先续期再做 identity 核验")
+    assert.ok(mock.calls.some((c) => c.url.endsWith("/oauth/token")))
+    assert.ok(!mock.calls.some((c) => c.url.includes("/api/mc/")), "OAuth 不调用只接受网页 Cookie 的内部接口")
+  }, [
+    [/\/oauth\/token/, () => json(OK_TOKEN)],
+    [/\/account\/points/, () => json(++pointCalls === 1 ? { data: { account: { totalGranted: 1000 }, activeGrants: [] } } : (() => {
+      const points = dailyPoints()
+      points.data.account.totalGranted = 3000
+      return points
+    })())],
+    [/\/account\/identity/, () => json({ data: { name: "测试账号" } })],
+  ])
+})
+
+test("checkin：identity 已响应但回读无批次时不伪造成功", async () => {
+  const { hooks } = await plugin(fakeClient())
+  const auth = { type: "oauth", apiBase: "https://meoo.test", access: "acc-1", refresh: "", expires: Date.now() + 3600_000 }
+  await withFetch(async () => {
+    const result = await hooks.auth.checkin(async () => auth)
+    assert.equal(result.outcome, "failed")
+    assert.match(result.message, /尚未确认/)
+  }, [
+    [/\/account\/points/, () => json({ data: { account: {}, activeGrants: [] } })],
+    [/\/account\/identity/, () => json({ data: { name: "测试账号" } })],
+  ])
+})
+
+test("checkin：手填项目服务 AK 返回 ineligible，不发签到请求", async () => {
+  const { hooks } = await plugin(fakeClient())
+  const result = await hooks.auth.checkin(async () => ({ type: "api", key: "meoo_project_service_v1.x" }))
+  assert.equal(result.outcome, "ineligible")
+  assert.match(result.message, /浏览器授权/)
+})
+
+test("checkin：401 返回 failed 并标记登录过期", async () => {
+  const { hooks } = await plugin(fakeClient())
+  const auth = { type: "oauth", apiBase: "https://meoo.test", access: "acc-dead", refresh: "", expires: Date.now() + 3600_000 }
+  await withFetch(async () => {
+    const result = await hooks.auth.checkin(async () => auth)
+    assert.equal(result.outcome, "failed")
+    assert.equal(result.signIn, "expired")
+  }, [[/\/account\/points/, () => json({ message: "denied" }, 401)]])
+})
+
 test("usage：按赠送来源给出带进度条的数量窗口（不再重复一条钱包窗口）", async () => {
   const { hooks } = await plugin(fakeClient())
   const auth = {
@@ -1007,6 +1099,7 @@ test("browserSignIn：授权 URL 带齐 PKCE 参数；回调 state 校验；换�
   try {
     const m = await browserSignIn(60_000)
     assert.equal(m.method, "auto")
+    assert.equal(m.opened, undefined, "默认方式仍由 Magpie 打开浏览器")
     const url = new URL(m.url)
     assert.equal(url.origin + url.pathname, "https://meoo.test/oauth/authorize")
     assert.equal(url.searchParams.get("response_type"), "code")
@@ -1037,6 +1130,23 @@ test("browserSignIn：授权 URL 带齐 PKCE 参数；回调 state 校验；换�
     assert.ok(body.get("code_verifier"))
   } finally {
     globalThis.fetch = prev
+    delete process.env.MEOO_MAIN_SITE_URL
+  }
+})
+
+test("browserSignIn：linkOnly 返回可复制链接且禁止宿主自动打开默认浏览器", async () => {
+  process.env.MEOO_MAIN_SITE_URL = "https://meoo.test"
+  try {
+    const m = await browserSignIn(20, { linkOnly: true })
+    assert.equal(m.method, "auto")
+    assert.equal(m.opened, true)
+    assert.match(m.instructions, /复制下方授权链接/)
+    assert.match(m.instructions, /另一个 Meoo 账号/)
+    assert.match(m.url, /^https:\/\/meoo\.test\/oauth\/authorize\?/)
+    const result = await m.callback()
+    assert.equal(result.type, "failed")
+    assert.match(result.error, /超时/)
+  } finally {
     delete process.env.MEOO_MAIN_SITE_URL
   }
 })

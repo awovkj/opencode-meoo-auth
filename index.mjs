@@ -155,11 +155,8 @@ function soonestLapse(grants) {
 }
 
 /**
- * 官方「每日登录赠送积分」的只读视图：从套餐权益里取 `daily_login`。
- *
- * 只读取、不代领：按 Meoo 的规则，每日首次登录由服务端发放（pricing.md
- * 「每日赠送」），插件不在后台模拟登录或调领取接口。权益接口偶尔不可用时
- * 返回 null，余额卡照常显示。
+ * 官方「每日登录赠送积分」的展示视图：从套餐权益里取 `daily_login`。
+ * 权益接口偶尔不可用时返回 null，余额卡照常显示；实际签到由 auth.checkin 触发。
  */
 function dailyLoginOf(entitlement) {
   const benefits = Array.isArray(entitlement?.benefits) ? entitlement.benefits : []
@@ -169,6 +166,52 @@ function dailyLoginOf(entitlement) {
   // -1 在权益里表示「不限」；0 或解析不出来按没有该权益处理。
   if (!Number.isFinite(raw) || raw === 0) return null
   return { quota: raw, unit: String(b.unit || "积分") }
+}
+
+// ---- 每日登录签到 ------------------------------------------------------------
+
+const shanghaiDate = (nowMs = Date.now()) => new Date(nowMs + 8 * 3_600_000).toISOString().slice(0, 10)
+
+/** 找今天的 DAILY_LOGIN 发放批次；Meoo 的 effectiveDate 是北京时间本地日期。 */
+function dailyGrantOf(points, day = shanghaiDate()) {
+  for (const grant of Array.isArray(points?.activeGrants) ? points.activeGrants : []) {
+    if (String(grant?.sourceType || "").toUpperCase() !== "DAILY_LOGIN") continue
+    if (String(grant?.effectiveDate || "").slice(0, 10) === day) return grant
+    const detail = (Array.isArray(grant?.grantDetails) ? grant.grantDetails : []).find(
+      (d) => String(d?.effectiveDate || "").slice(0, 10) === day,
+    )
+    if (detail) return { ...grant, ...detail }
+  }
+  return null
+}
+
+/**
+ * 先查批次避免重复签到，再执行 OAuth 续期（如有 refresh）与官方登录链同款的 identity 核验并回读积分。
+ * 只有当天 DAILY_LOGIN 批次真实出现才报告 claimed，不把一次接口 200 当成到账。
+ */
+async function claimDailyLogin(ctx, a) {
+  const today = shanghaiDate()
+  const before = await controlRequest(ctx, a, "GET", "/open/v1/cli-compat/account/points")
+  if (dailyGrantOf(before, today)) return { outcome: "done", message: "今日已签到，每日登录赠送已到账" }
+
+  // 每日首次 OAuth 登录/续期可能由服务端视为当日登录；只在今天尚无批次时
+  // 强制续期，避免已签到账号每天无谓轮换 refresh token。没有 refresh 的旧记录
+  // 仍执行同一套 identity 核验。
+  const { a: verified } = a.refresh ? await currentAuth(ctx, a, true) : { a }
+  await fetchIdentity(ctx, verified)
+  const after = await controlRequest(ctx, verified, "GET", "/open/v1/cli-compat/account/points")
+  const grant = dailyGrantOf(after, today)
+  if (!grant) return { outcome: "failed", message: "登录态核验已完成，但尚未确认今日积分到账，稍后重试" }
+
+  const beforeTotal = Number(before?.account?.totalGranted)
+  const afterTotal = Number(after?.account?.totalGranted)
+  const delta = Number.isFinite(beforeTotal) && Number.isFinite(afterTotal) ? Math.max(0, afterTotal - beforeTotal) : 0
+  const credit = delta || int(grant.totalInitialAmount)
+  return {
+    outcome: "claimed",
+    ...(credit > 0 ? { credit } : {}),
+    message: `签到成功${credit ? ` +${credit} 积分` : "，已确认每日登录赠送批次"}`,
+  }
 }
 
 // ---- OAuth（Authorization Code + PKCE，public client）----------------------
@@ -641,8 +684,8 @@ async function buildSignedInAuth(tokens, apiBase) {
   }
 }
 
-/** 方式一：浏览器 PKCE 授权，本机 loopback 自动收回调，AK 全自动解析。 */
-async function browserSignIn(timeoutMs = 10 * 60 * 1000) {
+/** 浏览器 PKCE 授权，本机 loopback 自动收回调，AK 全自动解析。 */
+async function browserSignIn(timeoutMs = 10 * 60 * 1000, { linkOnly = false } = {}) {
   const apiBase = mainOrigin()
   const clientId = clientIdFor(apiBase)
   const verifier = randomBytes(32).toString("base64url")
@@ -720,8 +763,12 @@ async function browserSignIn(timeoutMs = 10 * 60 * 1000) {
   timer.unref?.()
   return {
     url: authorize.toString(),
-    instructions: "在浏览器登录 Meoo 并点一次「授权」后，会自动返回此处；项目和 AI 服务 AK 都会自动解析。",
+    instructions: linkOnly
+      ? "复制下方授权链接，到你要登录另一个 Meoo 账号的浏览器或隐私窗口中打开。完成授权后会自动返回此处；项目和 AI 服务 AK 都会自动解析。"
+      : "在浏览器登录 Meoo 并点一次「授权」后，会自动返回此处；项目和 AI 服务 AK 都会自动解析。",
     method: "auto",
+    // Magpie 看到 opened 就不再调默认浏览器，但仍显示链接与复制按钮。
+    ...(linkOnly ? { opened: true } : {}),
     async callback() {
       return await done
     },
@@ -1153,6 +1200,26 @@ export const MeooAuthPlugin = async ({ client }) => {
           ...(a.serviceAk ? { serviceAk: a.serviceAk, serviceAkProjectId: a.serviceAkProjectId, projectUrlId: a.projectUrlId, apiBase: a.apiBase } : {}),
         }
       },
+      // Magpie 会据此显示「自动签到」开关与「立即签到」按钮，并按北京时间
+      // 每个账号每天调用一次。手填项目服务 AK 没有网页会话，不能触发每日登录初始化。
+      async checkin(getAuth) {
+        try {
+          const auth = await getAuth()
+          if (!auth) return { outcome: "failed", message: "还没有连接 Meoo" }
+          if (auth.type === "api") {
+            return { outcome: "ineligible", message: "项目服务 AK 不支持每日签到；请改用浏览器授权登录" }
+          }
+          if (auth.type !== "oauth") return { outcome: "failed", message: "登录态类型未知，无法签到" }
+          const { a } = await currentAuth(ctx, auth)
+          return await claimDailyLogin(ctx, a)
+        } catch (e) {
+          return {
+            outcome: "failed",
+            message: e?.message ?? String(e),
+            ...(e?.signIn === "expired" || e?.status === 401 ? { signIn: "expired" } : {}),
+          }
+        }
+      },
       // 余额：Meoo 的积分账户（控制面 /account/points）。顶层 balance 就是卡片底部那行余额；
       // activeGrants 里是每一批赠送积分（订阅/登录/邀请）的发放量与剩余量，
       // 按来源各给一条 limit/amount/used 的数量窗口——分母是真实发放量，宿主才画进度条。
@@ -1226,8 +1293,7 @@ export const MeooAuthPlugin = async ({ client }) => {
           }
         }
         if (frozen > 0) windows.push({ name: "冻结", display: `${fmt(frozen)} 积分`, aside: true })
-        // 官方「每日登录赠送积分」只做只读展示：额度来自套餐权益，是否到账由服务端在
-        // 正常登录时决定；插件不代签、不自动领取。
+        // 每日登录额度来自套餐权益；签到状态以积分批次为准，签到动作见 checkin。
         const daily = dailyLoginOf(entitlement)
         if (daily) {
           const amount = daily.quota === -1 ? "不限" : `${fmt(daily.quota)} ${daily.unit}/日`
@@ -1276,6 +1342,11 @@ export const MeooAuthPlugin = async ({ client }) => {
         },
         {
           type: "oauth",
+          label: "复制授权链接（不自动打开浏览器，适合添加另一个账号）",
+          authorize: async () => browserSignIn(undefined, { linkOnly: true }),
+        },
+        {
+          type: "oauth",
           label: "复用本机登录态（dsh-meoo-connect / meoo-proxy）",
           authorize: async () => reuseSignIn(),
         },
@@ -1317,6 +1388,9 @@ export const _internal = {
   apiBaseOf,
   gatewayBase,
   dailyLoginOf,
+  shanghaiDate,
+  dailyGrantOf,
+  claimDailyLogin,
   shrinkChatBody,
   gatewayFetch,
   bytesOf,
